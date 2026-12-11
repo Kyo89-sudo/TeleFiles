@@ -469,10 +469,10 @@ void Engine::onAuthState(const json& st) {
             if (auth_.state == AuthState::LoggingOut) {
                 uploadsBlockedUntil_ = {};
                 // I worker devono rilasciare i trasferimenti prima di distruggerli.
-                for (auto& t : transfers_) {
-                    if (!t->workerBusy && !t->prefetchBusy) continue;
-                    t->abort->store(true);
-                    t->cancelRequested = true;
+                for (auto& tr : transfers_) {
+                    if (!tr->workerBusy && !tr->prefetchBusy) continue;
+                    tr->abort->store(true);
+                    tr->cancelRequested = true;
                 }
                 transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
                                                 [](const std::unique_ptr<Transfer>& x) { return !x->workerBusy && !x->prefetchBusy; }),
@@ -1617,9 +1617,9 @@ void Engine::onDownloadPartDone(Transfer& t, const std::string& localPath) {
             std::string ext = guessExtension(tr.partialPath);
             if (!ext.empty()) {
                 std::string dir = p8(u8p(tr.destPath).parent_path());
-                std::string base = fileNameOf(tr.destPath);
-                if (base.size() > 4 && base.compare(base.size() - 4, 4, ".001") == 0) base.resize(base.size() - 4);
-                tr.destPath = uniquePath(dir, base + ext);
+                std::string stem = fileNameOf(tr.destPath);
+                if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".001") == 0) stem.resize(stem.size() - 4);
+                tr.destPath = uniquePath(dir, stem + ext);
                 tr.name = fileNameOf(tr.destPath);
                 log("estensione ricavata dal contenuto: " + tr.name);
             }
