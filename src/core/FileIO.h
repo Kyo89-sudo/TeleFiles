@@ -1,5 +1,6 @@
 // TeleFiles - accesso ai file con percorsi UTF-8 (portabile Windows/Linux)
 #pragma once
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -125,6 +126,17 @@ inline std::string sanitizeFileName(std::string s) {
             c = '_';
     while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.pop_back();
     if (s.empty()) s = "file";
+    // nomi riservati di Windows (anche con estensione: "con.txt", "NUL.mkv") non si possono creare
+    std::string stem = s.substr(0, s.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    for (char& c : stem) c = (char)std::toupper((unsigned char)c);
+    static const char* reserved[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+    bool bad = false;
+    for (const char* r : reserved) bad = bad || stem == r;
+    if (stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) &&
+        stem[3] >= '0' && stem[3] <= '9')
+        bad = true;
+    if (bad) s = "_" + s;
     return s;
 }
 

@@ -1,5 +1,18 @@
 #include "Sha256.h"
+#include <cstdlib>
 #include <cstring>
+
+// SHA-256 con le istruzioni SHA-NI (Intel dal 2017 circa / Ice Lake, AMD Zen): 5-8 volte più
+// veloce del codice portabile. Si usano solo se la CPU le ha; altrimenti il codice portabile.
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define TF_SHA_X86 1
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace tf {
 
@@ -23,7 +36,7 @@ void Sha256::reset() {
     total_ = 0;
 }
 
-void Sha256::block(const uint8_t* p) {
+static void blockScalar(uint32_t* h_, const uint8_t* p) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i)
         w[i] = (uint32_t)p[i*4] << 24 | (uint32_t)p[i*4+1] << 16 | (uint32_t)p[i*4+2] << 8 | p[i*4+3];
@@ -45,6 +58,146 @@ void Sha256::block(const uint8_t* p) {
     h_[0]+=a; h_[1]+=b; h_[2]+=c; h_[3]+=d; h_[4]+=e; h_[5]+=f; h_[6]+=g; h_[7]+=h;
 }
 
+
+#ifdef TF_SHA_X86
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TF_SHA_TARGET __attribute__((target("sha,sse4.1,ssse3")))
+#else
+#define TF_SHA_TARGET
+#endif
+
+// Implementazione classica con SHA-NI (schema di Intel): 4 round per istruzione sha256rnds2 x2.
+TF_SHA_TARGET static void blocksShaNi(uint32_t* state, const uint8_t* data, size_t n) {
+    const __m128i MASK = _mm_set_epi64x(0x0c0d0e0f08090a0bULL, 0x0405060700010203ULL);
+    __m128i tmp = _mm_loadu_si128((const __m128i*)&state[0]);
+    __m128i st1 = _mm_loadu_si128((const __m128i*)&state[4]);
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);          // CDAB
+    st1 = _mm_shuffle_epi32(st1, 0x1B);          // EFGH
+    __m128i st0 = _mm_alignr_epi8(tmp, st1, 8);  // ABEF
+    st1 = _mm_blend_epi16(st1, tmp, 0xF0);       // CDGH
+
+    while (n--) {
+        const __m128i abef = st0, cdgh = st1;
+        __m128i msg, m0, m1, m2, m3, t;
+
+#define TF_K(i) _mm_loadu_si128((const __m128i*)&K[i])
+#define TF_RND(m, i)                                         \
+        msg = _mm_add_epi32(m, TF_K(i));                     \
+        st1 = _mm_sha256rnds2_epu32(st1, st0, msg);          \
+        msg = _mm_shuffle_epi32(msg, 0x0E);                  \
+        st0 = _mm_sha256rnds2_epu32(st0, st1, msg);
+
+        m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(data + 0)), MASK);
+        TF_RND(m0, 0)
+        m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(data + 16)), MASK);
+        TF_RND(m1, 4)
+        m0 = _mm_sha256msg1_epu32(m0, m1);
+        m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(data + 32)), MASK);
+        TF_RND(m2, 8)
+        m1 = _mm_sha256msg1_epu32(m1, m2);
+        m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(data + 48)), MASK);
+
+        // round 12-59: schema ripetuto con la pianificazione dei messaggi
+#define TF_STEP(a, b, c, d, i)                               \
+        msg = _mm_add_epi32(d, TF_K(i));                     \
+        st1 = _mm_sha256rnds2_epu32(st1, st0, msg);          \
+        t = _mm_alignr_epi8(d, c, 4);                        \
+        a = _mm_add_epi32(a, t);                             \
+        a = _mm_sha256msg2_epu32(a, d);                      \
+        msg = _mm_shuffle_epi32(msg, 0x0E);                  \
+        st0 = _mm_sha256rnds2_epu32(st0, st1, msg);          \
+        c = _mm_sha256msg1_epu32(c, d);
+
+        TF_STEP(m0, m1, m2, m3, 12)
+        TF_STEP(m1, m2, m3, m0, 16)
+        TF_STEP(m2, m3, m0, m1, 20)
+        TF_STEP(m3, m0, m1, m2, 24)
+        TF_STEP(m0, m1, m2, m3, 28)
+        TF_STEP(m1, m2, m3, m0, 32)
+        TF_STEP(m2, m3, m0, m1, 36)
+        TF_STEP(m3, m0, m1, m2, 40)
+        TF_STEP(m0, m1, m2, m3, 44)
+        TF_STEP(m1, m2, m3, m0, 48)
+        // round 52-63: niente più msg1
+        msg = _mm_add_epi32(m1, TF_K(52));
+        st1 = _mm_sha256rnds2_epu32(st1, st0, msg);
+        t = _mm_alignr_epi8(m1, m0, 4);
+        m2 = _mm_add_epi32(m2, t);
+        m2 = _mm_sha256msg2_epu32(m2, m1);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        st0 = _mm_sha256rnds2_epu32(st0, st1, msg);
+
+        msg = _mm_add_epi32(m2, TF_K(56));
+        st1 = _mm_sha256rnds2_epu32(st1, st0, msg);
+        t = _mm_alignr_epi8(m2, m1, 4);
+        m3 = _mm_add_epi32(m3, t);
+        m3 = _mm_sha256msg2_epu32(m3, m2);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        st0 = _mm_sha256rnds2_epu32(st0, st1, msg);
+
+        TF_RND(m3, 60)
+#undef TF_STEP
+#undef TF_RND
+#undef TF_K
+        st0 = _mm_add_epi32(st0, abef);
+        st1 = _mm_add_epi32(st1, cdgh);
+        data += 64;
+    }
+
+    tmp = _mm_shuffle_epi32(st0, 0x1B);          // FEBA
+    st1 = _mm_shuffle_epi32(st1, 0xB1);          // DCHG
+    st0 = _mm_blend_epi16(tmp, st1, 0xF0);       // DCBA
+    st1 = _mm_alignr_epi8(st1, tmp, 8);          // ABEF -> HGFE
+    _mm_storeu_si128((__m128i*)&state[0], st0);
+    _mm_storeu_si128((__m128i*)&state[4], st1);
+}
+
+static bool cpuHasShaNi() {
+#ifdef _MSC_VER
+    unsigned b = 0, c = 0;
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    c = (unsigned)r[2];
+    bool sse41 = (c >> 19) & 1, ssse3 = (c >> 9) & 1;
+    __cpuidex(r, 7, 0);
+    b = (unsigned)r[1];
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
+    __cpuid(1, a, b, c, d);
+    bool sse41 = (c >> 19) & 1, ssse3 = (c >> 9) & 1;
+    __cpuid_count(7, 0, a, b, c, d);
+#endif
+    return sse41 && ssse3 && ((b >> 29) & 1);
+}
+
+#endif  // TF_SHA_X86
+
+// Scelta fatta una volta sola; TF_SHA_PORTABLE=1 nell'ambiente forza il codice portabile (test).
+static bool useShaNi() {
+#ifdef TF_SHA_X86
+    static const bool on = [] {
+        const char* e = std::getenv("TF_SHA_PORTABLE");
+        return !(e && *e == '1') && cpuHasShaNi();
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool Sha256::hardwareAccelerated() { return useShaNi(); }
+
+void Sha256::blocks(const uint8_t* p, size_t n) {
+#ifdef TF_SHA_X86
+    if (useShaNi()) { blocksShaNi(h_, p, n); return; }
+#endif
+    for (; n; --n, p += 64) blockScalar(h_, p);
+}
+
 void Sha256::update(const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += len;
@@ -52,9 +205,14 @@ void Sha256::update(const void* data, size_t len) {
         size_t take = 64 - bufLen_ < len ? 64 - bufLen_ : len;
         std::memcpy(buf_ + bufLen_, p, take);
         bufLen_ += take; p += take; len -= take;
-        if (bufLen_ == 64) { block(buf_); bufLen_ = 0; }
+        if (bufLen_ == 64) { blocks(buf_, 1); bufLen_ = 0; }
     }
-    while (len >= 64) { block(p); p += 64; len -= 64; }
+    if (len >= 64) {
+        size_t n = len / 64;
+        blocks(p, n);
+        p += n * 64;
+        len -= n * 64;
+    }
     if (len) { std::memcpy(buf_, p, len); bufLen_ = len; }
 }
 

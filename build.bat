@@ -7,7 +7,7 @@ rem ===========================================================================
 setlocal EnableExtensions
 title TeleFiles - compilazione
 pushd "%~dp0"
-set "VER=0.2.0"
+set "VER=0.2.1"
 
 echo.
 echo  TeleFiles %VER% - compilazione

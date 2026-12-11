@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.1 — 2026-12-11
+
+### Più veloce
+- **SHA-256 con le istruzioni della CPU (SHA-NI)**: sui processori che le hanno (Intel recenti,
+  AMD Ryzen) l'hash è 4-8 volte più veloce. Divisione in upload e ricomposizione in download non sono
+  più limitate dal calcolo dell'hash ma dal disco. Sulle CPU senza SHA-NI resta il codice di prima.
+  Il formato delle parti non cambia.
+- **La parte successiva si prepara durante l'invio**: mentre Telegram riceve la parte N, TeleFiles
+  estrae già la N+1, quindi tra una parte e l'altra non c'è più l'attesa di "Preparo la parte". Serve
+  spazio temporaneo per due parti invece di una.
+- L'elenco file viene ricopiato e riordinato solo quando cambia, non a ogni ridisegno (prima fino a
+  30 volte al secondo durante i trasferimenti).
+
+### Correzioni
+- Un file appena inviato compare subito nell'elenco della chat aperta senza ricaricarlo tutto: con
+  le cartelle di tanti file l'elenco si svuotava e ricaricava a ogni invio.
+- Una parte scaricata con hash errato ora viene riscaricata da sola (fino a 2 volte) invece di
+  mandare il download in errore.
+- Nomi di file riservati di Windows (`CON`, `NUL`, `AUX`, `COM1`, `con.txt`…) non fanno più
+  fallire il download: vengono salvati con un `_` davanti.
+- Id in formato inatteso negli aggiornamenti di TDLib non possono più far chiudere l'app.
+- Annullando un upload diviso viene rimossa anche la cartella temporanea vuota.
+- Ricerca: se l'indice di Telegram non trova nulla (parole dentro nomi con `_` o `.`), si cerca nei
+  nomi dei file della chat (dal 9 novembre).
+- Limiti di Telegram sugli upload (`FLOOD_WAIT`, "Too Many Requests"): si attende il tempo indicato
+  e l'invio riprende da solo (dal 9 novembre).
+
+### Interfaccia
+- Emoji a colori nei nomi di chat e file.
+- Titolo della chat con la taglia ottica "Text" di Segoe UI Variable (la "Display" è pensata per i
+  testi dai 20 px in su).
+- Nelle conferme il pulsante per tornare indietro si chiama "Indietro" e non più "Annulla", che si
+  confondeva con "Annulla trasferimento".
+- Se si attiva o disattiva ClearType nelle impostazioni di Windows, il testo si aggiorna subito.
+
 ## 0.2.0 — 2026-11-06
 
 ### Correzioni

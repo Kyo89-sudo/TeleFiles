@@ -158,6 +158,7 @@ public:
     Filter filter();
     std::string query();
     std::vector<FileEntry> entries();
+    uint64_t entriesRevision();  // cambia quando cambia l'elenco file (per non ricopiarlo a ogni disegno)
     int64_t totalCount();        // numero di file nella chat (filtro corrente), -1 se ignoto
     bool listLoading();
     bool listHasMore();
@@ -229,6 +230,9 @@ private:
     void finishDownload(Transfer& t);
     void startUploadStep(Transfer& t);
     void preparePart(Transfer& t);
+    void nextUploadPart(Transfer& t);
+    void maybePrefetch(Transfer& t);
+    void discardPrefetch(Transfer& t);
     void uploadPath(Transfer& t, const std::string& path);
     void stopPendingUpload(Transfer& t);
     void onSendSucceeded(int64_t oldMsgId, const json& msg);
@@ -236,7 +240,7 @@ private:
     void handleUploadFailure(Transfer& t, const std::string& error);
     void fail(Transfer& t, const std::string& err);
     void collectGroupParts(Transfer& t);
-    void runWorker(int tid, std::function<void(Transfer&, std::function<bool(int64_t)>)> work);
+    void runWorker(int tid, std::function<void(Transfer&, std::function<bool(int64_t)>)> work, bool prefetch = false);
     void saveQueue();
     void loadQueue();
     void restoreTransfers();
@@ -259,6 +263,7 @@ private:
     Filter filter_ = Filter::All;
     std::string query_;
     std::vector<FileEntry> entries_;
+    uint64_t entriesRev_ = 1;
     std::map<std::string, size_t> entryIndex_;
     uint64_t listGen_ = 0;
     int64_t nextFromMsg_ = 0;
