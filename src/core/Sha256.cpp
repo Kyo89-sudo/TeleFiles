@@ -180,8 +180,19 @@ static bool cpuHasShaNi() {
 static bool useShaNi() {
 #ifdef TF_SHA_X86
     static const bool on = [] {
+        bool forcePortable = false;
+#ifdef _MSC_VER
+        char* e = nullptr;
+        size_t n = 0;
+        if (_dupenv_s(&e, &n, "TF_SHA_PORTABLE") == 0 && e) {
+            forcePortable = *e == '1';
+            free(e);
+        }
+#else
         const char* e = std::getenv("TF_SHA_PORTABLE");
-        return !(e && *e == '1') && cpuHasShaNi();
+        forcePortable = e && *e == '1';
+#endif
+        return !forcePortable && cpuHasShaNi();
     }();
     return on;
 #else
