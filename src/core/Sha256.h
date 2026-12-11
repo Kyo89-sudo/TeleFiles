@@ -14,6 +14,7 @@ public:
     void update(const void* data, size_t len);
     std::array<uint8_t, 32> digest();      // non modifica lo stato interno
     std::string hex();                     // digest() in esadecimale minuscolo
+    static bool hardwareAccelerated();     // true se si usano le istruzioni SHA-NI della CPU
 
     // Hash di un intero file; 'progress' (opzionale) riceve i byte letti finora.
     // Restituisce stringa vuota in caso di errore di lettura.
@@ -24,7 +25,7 @@ public:
     }
 
 private:
-    void block(const uint8_t* p);
+    void blocks(const uint8_t* p, size_t n);  // n blocchi da 64 byte
     uint32_t h_[8];
     uint8_t buf_[64];
     size_t bufLen_ = 0;

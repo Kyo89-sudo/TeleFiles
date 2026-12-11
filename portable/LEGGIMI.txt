@@ -1,4 +1,4 @@
-TeleFiles Portable 0.2.0
+TeleFiles Portable 0.2.1
 ========================
 
 Non serve installare nulla: TeleFiles.exe è un unico file senza DLL.

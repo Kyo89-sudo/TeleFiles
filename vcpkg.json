@@ -1,6 +1,6 @@
 {
   "name": "telefiles",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "builtin-baseline": "29718cfec805208b4e2d80ed91e681143b488dd7",
   "dependencies": [
     "tdlib",

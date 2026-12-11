@@ -44,6 +44,17 @@ static bool jbool(const json& j, const char* k) {
     return v.is_boolean() && v.get<bool>();
 }
 static std::string jtype(const json& j) { return jstr(j, "@type"); }
+// id in un array JSON: TDLib può serializzarli come numeri o come stringhe; mai eccezioni
+static int64_t jidv(const json& v) {
+    if (v.is_number_integer()) return v.get<int64_t>();
+    if (v.is_string()) {
+        const std::string& s = v.get_ref<const std::string&>();
+        int64_t out = 0;
+        auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+        return r.ec == std::errc() ? out : 0;
+    }
+    return 0;
+}
 
 // ---------------------------------------------------------------- cartelle nella didascalia
 
@@ -158,6 +169,11 @@ struct Engine::Transfer {
     bool sending = false;            // messaggio con il file in corso (TDLib carica e poi invia)
     int64_t sendingMsgId = 0;        // id temporaneo del messaggio, noto dalla risposta a sendMessage
     bool stopWhenKnown = false;      // pausa/annulla chiesti prima di conoscere l'id: ritirarlo appena arriva
+    // parte successiva preparata in anticipo mentre la corrente viene inviata
+    int nextIdx = -1;                // indice (0-based) della parte in preparazione/pronta, -1 nessuna
+    std::string nextPart, nextSha;
+    bool nextReady = false, prefetchBusy = false, awaitPrefetch = false;
+    int corruptRetries = 0;          // download: parti con hash errato riscaricate in automatico
 
     bool active() const {
         return st == TStatus::Preparing || st == TStatus::Active || st == TStatus::Joining ||
@@ -359,7 +375,8 @@ void Engine::onUpdate(const json& u) {
             std::set<int64_t> ids;
             const json& arr = jget(u, "message_ids");
             if (arr.is_array())
-                for (auto& v : arr) ids.insert(v.is_string() ? std::stoll(v.get<std::string>()) : v.get<int64_t>());
+                for (auto& v : arr)
+                    if (int64_t id = jidv(v)) ids.insert(id);
             removeMessages(jint(u, "chat_id"), ids);
         }
     } else if (t == "updateChatTitle") {
@@ -453,12 +470,12 @@ void Engine::onAuthState(const json& st) {
                 uploadsBlockedUntil_ = {};
                 // I worker devono rilasciare i trasferimenti prima di distruggerli.
                 for (auto& t : transfers_) {
-                    if (!t->workerBusy) continue;
+                    if (!t->workerBusy && !t->prefetchBusy) continue;
                     t->abort->store(true);
                     t->cancelRequested = true;
                 }
                 transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
-                                                [](const std::unique_ptr<Transfer>& x) { return !x->workerBusy; }),
+                                                [](const std::unique_ptr<Transfer>& x) { return !x->workerBusy && !x->prefetchBusy; }),
                                  transfers_.end());
                 queueDirty_ = true;
             }
@@ -675,7 +692,8 @@ void Engine::loadChatList() {
                                 const json& ids = jget(r, "chat_ids");
                                 if (!ids.is_array()) return;
                                 std::vector<int64_t> order;
-                                for (auto& v : ids) order.push_back(v.is_string() ? std::stoll(v.get<std::string>()) : v.get<int64_t>());
+                                for (auto& v : ids)
+                                    if (int64_t id = jidv(v)) order.push_back(id);
                                 for (int64_t id : chatOrder_)
                                     if (std::find(order.begin(), order.end(), id) == order.end()) order.push_back(id);
                                 chatOrder_ = order;
@@ -761,8 +779,11 @@ static bool fileNameContains(const std::string& name, const std::string& query) 
 #endif
 }
 
+uint64_t Engine::entriesRevision() { std::lock_guard<std::recursive_mutex> g(mu_); return entriesRev_; }
+
 void Engine::reloadList() {
     ++listGen_;
+    ++entriesRev_;
     entries_.clear();
     entryIndex_.clear();
     nextFromMsg_ = 0;
@@ -939,6 +960,7 @@ void Engine::addMessage(const json& m, std::vector<FileEntry>& out) {
 }
 
 void Engine::mergeEntry(const FileEntry& e) {
+    ++entriesRev_;
     auto it = entryIndex_.find(e.key);
     if (it == entryIndex_.end()) {
         entryIndex_[e.key] = entries_.size();
@@ -1133,8 +1155,13 @@ void Engine::cancel(int id) {
     } else {
         if (t->sending && t->st != TStatus::Done) stopPendingUpload(*t);
         if (!t->workerBusy && !t->tempPart.empty() && !t->stopWhenKnown) removeFile(t->tempPart);
+        if (!t->prefetchBusy) discardPrefetch(*t);
+        if (!t->workerBusy && !t->prefetchBusy && !t->stopWhenKnown && !t->gid.empty()) {
+            std::error_code ec;
+            fs::remove(u8p(joinPath(cfg_.tempDir, t->gid)), ec);  // solo se vuota
+        }
     }
-    if (t->workerBusy || t->stopWhenKnown) {
+    if (t->workerBusy || t->stopWhenKnown || t->prefetchBusy) {
         t->cancelRequested = true;  // rimosso quando il passo in corso termina
     } else {
         transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(),
@@ -1248,10 +1275,10 @@ void Engine::fail(Transfer& t, const std::string& err) {
     changed();
 }
 
-void Engine::runWorker(int tid, std::function<void(Transfer&, std::function<bool(int64_t)>)> work) {
+void Engine::runWorker(int tid, std::function<void(Transfer&, std::function<bool(int64_t)>)> work, bool prefetch) {
     Transfer* t = find(tid);
     if (!t) return;
-    t->workerBusy = true;
+    (prefetch ? t->prefetchBusy : t->workerBusy) = true;
     workers_++;
     auto abort = t->abort;
     std::thread([this, t, tid, work, abort] {
@@ -1550,7 +1577,24 @@ void Engine::onDownloadPartDone(Transfer& t, const std::string& localPath) {
         tr.workerBusy = false;
         td_->send({{"@type", "deleteFile"}, {"file_id", part.fileId}});
         if (tr.cancelRequested) { removeFile(tr.partialPath); cancel(tid); return; }
+        if (!ok && partialValid && err.find("corrotta") != std::string::npos && tr.corruptRetries < 2) {
+            // parte arrivata corrotta: TDLib cancella la sua copia e la si riscarica da capo
+            ++tr.corruptRetries;
+            tr.done = base;
+            log(err + " (tentativo " + std::to_string(tr.corruptRetries) + ")");
+            tr.st = TStatus::Active;
+            td_->send({{"@type", "deleteFile"}, {"file_id", part.fileId}}, [this, tid](const json&) {
+                std::lock_guard<std::recursive_mutex> lk(mu_);
+                Transfer* tx = find(tid);
+                if (!tx || tx->st != TStatus::Active || tx->cancelRequested) return;
+                if (tx->pauseRequested) { tx->pauseRequested = false; tx->st = TStatus::Paused; schedule(); changed(); return; }
+                startDownloadPart(*tx);
+            });
+            changed();
+            return;
+        }
         if (!ok) { tr.done = base; fail(tr, err); return; }
+        tr.corruptRetries = 0;
         tr.baseDone = base + part.size;
         tr.done = tr.baseDone;
         tr.curPart++;
@@ -1603,7 +1647,118 @@ void Engine::startUploadStep(Transfer& t) {
         uploadPath(t, t.srcPath);
         return;
     }
+    nextUploadPart(t);
+}
+
+// Parte t.partIdx da inviare: quella preparata in anticipo se pronta, altrimenti si attende la
+// preparazione in corso o la si estrae adesso.
+void Engine::nextUploadPart(Transfer& t) {
+    const int64_t len = t.partLen(t.partIdx);
+    if (t.nextIdx == t.partIdx && t.nextReady && fileSize(t.nextPart) == len) {
+        t.tempPart = t.nextPart;
+        if ((int)t.partShas.size() <= t.partIdx) t.partShas.resize(t.partIdx + 1);
+        t.partShas[t.partIdx] = t.nextSha;
+        t.nextIdx = -1;
+        t.nextReady = false;
+        t.nextPart.clear();
+        t.nextSha.clear();
+        log("parte " + std::to_string(t.partIdx + 1) + "/" + std::to_string(t.partCount) + " di " + t.name +
+            ": gi\u00E0 pronta");
+        if (t.pauseRequested) {
+            t.pauseRequested = false;
+            t.st = TStatus::Paused;
+            schedule();
+            changed();
+            return;
+        }
+        uploadPath(t, t.tempPart);
+        return;
+    }
+    if (t.prefetchBusy && t.nextIdx == t.partIdx) {
+        // la preparazione è a metà: prosegue da sola e al termine riparte l'invio
+        t.st = TStatus::Preparing;
+        t.awaitPrefetch = true;
+        t.prepTotal = len;
+        t.prepDone = 0;
+        changed();
+        return;
+    }
+    if (!t.prefetchBusy) discardPrefetch(t);
+    if (t.pauseRequested) {
+        t.pauseRequested = false;
+        t.st = TStatus::Paused;
+        schedule();
+        changed();
+        return;
+    }
     preparePart(t);
+}
+
+void Engine::discardPrefetch(Transfer& t) {
+    if (t.prefetchBusy) return;
+    if (!t.nextPart.empty() && t.nextPart != t.tempPart) removeFile(t.nextPart);
+    t.nextIdx = -1;
+    t.nextReady = false;
+    t.nextPart.clear();
+    t.nextSha.clear();
+}
+
+// Mentre TDLib carica la parte corrente, estrae la successiva: tra una parte e l'altra non c'è più
+// l'attesa di "Preparo la parte". Serve spazio temporaneo per due parti invece di una.
+void Engine::maybePrefetch(Transfer& t) {
+    if (!t.split || t.prefetchBusy || shuttingDown_) return;
+    const int idx = t.partIdx + 1;
+    if (idx >= t.partCount) return;
+    const int64_t off = (int64_t)idx * t.partSize, len = t.partLen(idx);
+    if (len <= 0) return;
+    if (t.nextIdx == idx && t.nextReady && fileSize(t.nextPart) == len) return;
+    discardPrefetch(t);
+    // l'hash del file intero avanza solo se arriva esattamente fino all'inizio di questa parte
+    const bool feed = t.upRunningValid && t.upRunningBytes == off;
+    if (t.upRunningValid && !feed && t.upRunningBytes != off + len) t.upRunningValid = false;
+    std::string dir = joinPath(cfg_.tempDir, t.gid);
+    makeDirs(dir);
+    t.nextIdx = idx;
+    t.nextReady = false;
+    t.nextPart = joinPath(dir, partFileName(t.name, idx + 1));
+    t.nextSha.clear();
+    auto running = std::make_shared<Sha256>(t.upRunning);
+    auto abort = t.abort;
+    const std::string dst = t.nextPart;
+    const int tid = t.id;
+    log("parte " + std::to_string(idx + 1) + "/" + std::to_string(t.partCount) + " di " + t.name + ": preparazione in anticipo");
+    runWorker(tid, [this, tid, idx, off, len, feed, running, abort, dst](Transfer& tr, std::function<bool(int64_t)>) {
+        std::string sha, err;
+        bool ok = extractPart(tr.srcPath, off, len, dst, sha,
+                              [&](int64_t v) {
+                                  std::lock_guard<std::recursive_mutex> lk(mu_);
+                                  if (tr.awaitPrefetch) { tr.prepDone = v; tr.prepTotal = len; }
+                                  return !abort->load();
+                              },
+                              err, feed ? running.get() : nullptr);
+        std::lock_guard<std::recursive_mutex> g(mu_);
+        tr.prefetchBusy = false;
+        if (ok && feed) {
+            tr.upRunning = *running;
+            tr.upRunningBytes = off + len;
+        }
+        if (!ok || tr.cancelRequested || tr.nextIdx != idx) {
+            if (!ok && !tr.cancelRequested) log("preparazione in anticipo non riuscita: " + err);
+            removeFile(dst);
+            if (tr.nextIdx == idx) { tr.nextIdx = -1; tr.nextPart.clear(); }
+            tr.nextReady = false;
+        } else {
+            tr.nextReady = true;
+            tr.nextSha = sha;
+        }
+        if (tr.cancelRequested) { tr.awaitPrefetch = false; cancel(tid); return; }
+        if (tr.awaitPrefetch) {
+            tr.awaitPrefetch = false;
+            tr.prepDone = tr.prepTotal = 0;
+            if (tr.st == TStatus::Preparing) nextUploadPart(tr);  // pronta, oppure la estrae adesso
+        }
+        changed();
+    }, true);
 }
 
 void Engine::preparePart(Transfer& t) {
@@ -1724,6 +1879,7 @@ void Engine::uploadPath(Transfer& t, const std::string& path) {
     log("invio " + (t.split ? "parte " + std::to_string(t.partIdx + 1) + "/" + std::to_string(t.partCount) + " di " : std::string()) +
         t.name + " (" + std::to_string(size) + " byte)");
     int tid = t.id;
+    if (t.split) maybePrefetch(t);
     td_->send({{"@type", "sendMessage"}, {"chat_id", t.chatId}, {"input_message_content", content}},
               [this, tid](const json& r) {
                   std::lock_guard<std::recursive_mutex> g(mu_);
@@ -1796,13 +1952,7 @@ void Engine::onSendSucceeded(int64_t oldMsgId, const json& msg) {
     t->partIdx++;
     queueDirty_ = true;
     if (t->partIdx < t->partCount) {
-        if (t->pauseRequested) {
-            t->pauseRequested = false;
-            t->st = TStatus::Paused;
-            schedule();
-        } else {
-            preparePart(*t);
-        }
+        nextUploadPart(*t);
     } else {
         t->st = TStatus::Done;
         t->done = t->total;
@@ -1812,8 +1962,25 @@ void Engine::onSendSucceeded(int64_t oldMsgId, const json& msg) {
             fs::remove(u8p(joinPath(cfg_.tempDir, t->gid)), ec);
         }
         schedule();
-        // mostra subito il nuovo file se la chat è aperta
-        if (jint(msg, "chat_id") == selChat_ && t->chatId == selChat_) reloadList();
+        discardPrefetch(*t);
+    }
+    // mostra subito il file (o la parte) inviato se la chat è aperta, senza ricaricare l'elenco:
+    // con una cartella di tanti file l'elenco si svuotava e ricaricava a ogni invio
+    if (jint(msg, "chat_id") == selChat_ && query_.empty() && msg.is_object()) {
+        std::vector<FileEntry> v;
+        addMessage(msg, v);
+        bool fits = true;
+        for (auto& e : v) {
+            if (filter_ == Filter::Documents && e.kind != FileKind::Document) fits = false;
+            if (filter_ == Filter::Video && e.kind != FileKind::Video) fits = false;
+            if (filter_ == Filter::Audio && e.kind != FileKind::Audio) fits = false;
+            if (filter_ == Filter::Photos && e.kind != FileKind::Photo) fits = false;
+            if (fits) {
+                bool isNew = !entryIndex_.count(e.key);
+                mergeEntry(e);
+                if (isNew && totalCount_ >= 0) ++totalCount_;
+            }
+        }
     }
     changed();
 }
@@ -1885,8 +2052,7 @@ bool Engine::popNotice(Notice& n) {
 
 void Engine::onMemberStatus(Chat& c, const json& status) {
     std::string st = jtype(status);
-    c.owner = st == "chatMemberStatusCreator" && jbool(status, "is_member") != false;
-    if (st == "chatMemberStatusCreator") c.owner = true;
+    c.owner = st == "chatMemberStatusCreator";
     c.admin = c.owner ||
               (st == "chatMemberStatusAdministrator" && jbool(jget(status, "rights"), "can_delete_messages")) ||
               (st == "chatMemberStatusAdministrator" && jbool(status, "can_delete_messages"));
@@ -1905,8 +2071,10 @@ void Engine::removeMessages(int64_t chatId, const std::set<int64_t>& ids) {
         bool drop = false;
         if (e.chatId == chatId) {
             if (e.isGroup) {
-                for (auto it = e.parts.begin(); it != e.parts.end();)
-                    it = ids.count(it->second.msgId) ? e.parts.erase(it) : std::next(it);
+                for (auto it = e.parts.begin(); it != e.parts.end();) {
+                    if (ids.count(it->second.msgId)) { it = e.parts.erase(it); ++entriesRev_; }
+                    else ++it;
+                }
                 drop = e.parts.empty();
             } else {
                 drop = ids.count(e.msgId) > 0;
@@ -1921,6 +2089,7 @@ void Engine::removeMessages(int64_t chatId, const std::set<int64_t>& ids) {
         }
     }
     if (any) {
+        ++entriesRev_;
         entryIndex_.clear();
         for (size_t i = 0; i < entries_.size(); ++i) entryIndex_[entries_[i].key] = i;
         if (totalCount_ > 0) totalCount_ = std::max<int64_t>(0, totalCount_ - (int64_t)ids.size());

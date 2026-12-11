@@ -215,7 +215,8 @@ void MainWindow::createFormats() {
         }
     };
     // Windows 11: Segoe UI Variable con la "taglia ottica" giusta per ogni dimensione, come le app
-    // di sistema (Small sotto i 12 px, Text per il corpo, Display per i titoli); Windows 10: Segoe UI.
+    // di sistema (Small fino a 12 px, Text per corpo e titoli medi, Display solo dai 20 px in su);
+    // Windows 10: Segoe UI.
     // Dimensioni intere: con i mezzi pixel le lettere cadono tra due pixel e appaiono sfocate.
     std::wstring smallF = pickFamily({L"Segoe UI Variable Small", L"Segoe UI", L"Tahoma"});
     std::wstring uiF = pickFamily({L"Segoe UI Variable Text", L"Segoe UI", L"Tahoma"});
@@ -226,7 +227,7 @@ void MainWindow::createFormats() {
     mk(fSemi_, ui, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     mk(fSmall_, sm, 12, DWRITE_FONT_WEIGHT_NORMAL);
     mk(fSmallSemi_, sm, 12, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    mk(fTitle_, dispF.c_str(), 16, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    mk(fTitle_, ui, 16, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     mk(fHeader_, dispF.c_str(), 22, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     mk(fBadge_, sm, 9, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     mk(fDoc_, sm, 7, DWRITE_FONT_WEIGHT_BOLD);
@@ -327,7 +328,9 @@ void MainWindow::text(const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* f
     f->SetTextAlignment(al);
     f->SetParagraphAlignment(va);
     brush_->SetColor(c);
-    rt_->DrawTextW(s.c_str(), (UINT32)s.size(), f, r, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    // emoji a colori (nomi di chat e file) dove Direct2D lo supporta (Windows 8.1+)
+    rt_->DrawTextW(s.c_str(), (UINT32)s.size(), f, r, brush_.Get(),
+                   D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
 void MainWindow::icon(Ic ic, D2D1_RECT_F r, D2D1_COLOR_F c, float px, bool duo, float weight) {
@@ -842,8 +845,15 @@ void MainWindow::drawContent(const Layout& lay) {
     int64_t sel = eng_.selectedChat();
     std::wstring title;
     for (auto& c : chats) if (c.id == sel) title = U(c.title);
-    entriesSnap_ = eng_.entries();
-    sortEntries();
+    // l'elenco si ricopia e riordina solo quando cambia (prima: a ogni disegno, fino a 30 volte al secondo)
+    uint64_t rev = eng_.entriesRevision();
+    if (rev != snapRev_ || sortCol_ != snapSortCol_ || sortDesc_ != snapSortDesc_) {
+        entriesSnap_ = eng_.entries();
+        sortEntries();
+        snapRev_ = rev;
+        snapSortCol_ = sortCol_;
+        snapSortDesc_ = sortDesc_;
+    }
     // a elenco completo si contano le righe (un gruppo di parti vale 1), altrimenti il totale del server
     int64_t tot = eng_.listHasMore() ? eng_.totalCount() : (int64_t)entriesSnap_.size();
     if (eng_.listLoading() && entriesSnap_.empty()) tot = -1;
@@ -1482,7 +1492,8 @@ bool MainWindow::confirm(const std::wstring& title, const std::wstring& body, co
 #ifdef TF_SIM_BUILD
     if (_wgetenv(L"TF_AUTOCONFIRM")) return true;  // solo per le prove automatiche
 #endif
-    TASKDIALOG_BUTTON buttons[] = {{1001, okLabel.c_str()}, {IDCANCEL, L"Annulla"}};
+    // "Indietro" e non "Annulla": accanto a "Annulla trasferimento" sarebbe ambiguo
+    TASKDIALOG_BUTTON buttons[] = {{1001, okLabel.c_str()}, {IDCANCEL, L"Indietro"}};
     TASKDIALOGCONFIG cfg{sizeof cfg};
     cfg.hwndParent = hwnd_;
     cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
@@ -2043,6 +2054,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_SETTINGCHANGE:
             if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0 && themeMode_ == 0) applyTheme();
+            if (wp == SPI_SETFONTSMOOTHING || wp == SPI_SETFONTSMOOTHINGTYPE || wp == SPI_SETFONTSMOOTHINGCONTRAST) {
+                // ClearType acceso/spento nelle impostazioni: si ricrea la superficie di disegno
+                rt_.Reset();
+                brush_.Reset();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             break;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {

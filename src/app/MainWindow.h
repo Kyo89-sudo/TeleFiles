@@ -193,6 +193,9 @@ private:
     std::atomic<bool> refreshPosted_{false};
     ULONGLONG lastTick_ = 0, lastPaint_ = 0, ignoreClicksUntil_ = 0;
     std::vector<FileEntry> entriesSnap_;
+    uint64_t snapRev_ = 0;
+    int snapSortCol_ = -1;
+    bool snapSortDesc_ = false;
     std::vector<Toast> toasts_;
     int modal_ = 0;         // 0 nessuna, 1 nuovo canale/gruppo
     bool modalGroup_ = false;
